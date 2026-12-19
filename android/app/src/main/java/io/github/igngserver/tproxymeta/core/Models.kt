@@ -1,0 +1,82 @@
+package io.github.igngserver.tproxymeta.core
+
+import android.graphics.drawable.Drawable
+
+data class DaemonStatus(
+    val enabled: Boolean = false,
+    val runtimeState: String = "stopped", // active | sleep_wifi | stopped | error
+    val mihomoRunning: Boolean = false,
+    val mihomoPid: String = "",
+    val daemonRunning: Boolean = false,
+    val rulesIntact: Boolean = false,
+    val activeProfile: String = "",
+    val proxyMode: String = "rule",       // rule | global | direct
+    val appMode: String = "all",          // all | blacklist | whitelist
+    val wifiAutoSleep: Boolean = false,
+    val currentWifiSsid: String = "",
+    val onBypassWifi: Boolean = false,
+    val wifiBypassCount: Int = 0,
+    val restoreOnBoot: Boolean = true,
+    val bypassVpnApps: Boolean = true,
+    val vpnBypassCount: Int = 0,
+    val whitelistCount: Int = 0,
+    val blacklistCount: Int = 0,
+    val secret: String = "",
+    val apiPort: Int = 19093,
+    val mixedPort: Int = 7890,
+    val tproxyPort: Int = 7893,
+    val lastError: String = ""
+)
+
+data class ProfileMeta(
+    val id: String,
+    val name: String,
+    val sourceType: String, // url | local | builtin
+    val url: String = "",
+    val updatedAt: Long = 0L,
+    val upload: Long = 0L,
+    val download: Long = 0L,
+    val total: Long = 0L,
+    val expire: Long = 0L
+)
+
+data class ProxyNodeInfo(
+    val name: String,
+    val type: String,
+    val delay: Int? = null, // null = untested, -1 = timeout/failed, >0 = ms
+    val isGroup: Boolean = false,
+    val now: String? = null,
+    val all: List<String> = emptyList()
+)
+
+data class ProxyGroupInfo(
+    val name: String,
+    val type: String,
+    val now: String,
+    val all: List<String>
+)
+
+data class TrafficStats(
+    val upSpeed: Long = 0L,
+    val downSpeed: Long = 0L,
+    val upTotal: Long = 0L,
+    val downTotal: Long = 0L,
+    val connectionsCount: Int = 0
+)
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+    val isSystem: Boolean,
+    val uid: Int,
+    val icon: Drawable? = null
+)
+
+data class SubDownloadResult(
+    val yaml: String,
+    val suggestedName: String?,
+    val upload: Long = 0L,
+    val download: Long = 0L,
+    val total: Long = 0L,
+    val expire: Long = 0L
+)

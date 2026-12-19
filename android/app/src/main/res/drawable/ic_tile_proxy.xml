@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Cohesive twin-chevron prism matching TProxy Meta launcher icon -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,4.2L3.3,10.7c-0.7,0.5 -0.9,1.5 -0.5,2.3l0.7,1.4c0.3,0.6 1.1,0.8 1.7,0.4L12,9.7l6.8,5.1c0.6,0.4 1.4,0.2 1.7,-0.4l0.7,-1.4c0.4,-0.8 0.2,-1.8 -0.5,-2.3L12,4.2z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,12.2L5.1,17.3c-0.6,0.4 -0.7,1.3 -0.3,1.8l0.6,0.8c0.4,0.5 1.1,0.6 1.7,0.2L12,16.5l4.9,3.6c0.5,0.4 1.3,0.3 1.7,-0.2l0.6,-0.8c0.4,-0.6 0.3,-1.4 -0.3,-1.8L12,12.2z" />
+</vector>

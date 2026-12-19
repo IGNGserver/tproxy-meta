@@ -1,0 +1,24 @@
+# Build outputs & binaries
+dist/
+*.apk
+*.aab
+*.zip
+module/bin/
+
+# Signing keys & secrets
+*.jks
+*.keystore
+android/local.properties
+
+# Gradle & IDE
+android/.gradle/
+android/build/
+android/app/build/
+.idea/
+*.iml
+.gradle/
+local.properties
+
+# OS files
+.DS_Store
+Thumbs.db
