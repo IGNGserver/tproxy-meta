@@ -1,0 +1,22 @@
+name: RelE
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check tag matches version
+        run: |
+          set -euo pipefail
+          version=$(sed -n -E "s/.*versionName = \"([^\"]+)\".*/\1/p" android/app/build.gradle.kts | head -1)
+          module_version=$(awk -F= "/^version=/{print \$2; exit}" module/module.prop)
+          echo "app=$version module=$module_version tag=$GITHUB_REF_NAME"
+          test "v$version" = "$GITHUB_REF_NAME"
+          test "$module_version" = "$version"
+      - run: echo hi
