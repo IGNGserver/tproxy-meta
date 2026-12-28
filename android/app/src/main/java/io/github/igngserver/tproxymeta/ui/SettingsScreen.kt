@@ -25,11 +25,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.igngserver.tproxymeta.R
@@ -40,40 +38,122 @@ import io.github.igngserver.tproxymeta.tile.TProxyTileService
 fun SettingsScreen(
     state: UiState,
     vm: MainViewModel,
-    openAppPickerImmediately: Boolean,
-    onAppPickerClosed: () -> Unit,
-    openWifiBypassImmediately: Boolean,
-    onWifiBypassClosed: () -> Unit
+    dialog: String,
+    onClosed: () -> Unit,
+    onProfiles: () -> Unit,
+    onLogs: () -> Unit
 ) {
     var showAppPicker by remember { mutableStateOf(false) }
     var showWifiBypassDialog by remember { mutableStateOf(false) }
     var showTestUrlDialog by remember { mutableStateOf(false) }
-    var showLogsDialog by remember { mutableStateOf(false) }
+    var search by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
+    val status = state.status
+    val enabled = state.backendError == null && state.rootGranted && !state.loading && !state.busy
+    val context = LocalContext.current
+    val scroll = rememberScrollState()
+    ScrollToTop { scroll.animateScrollTo(0) }
 
-    LaunchedEffect(openAppPickerImmediately) {
-        if (openAppPickerImmediately) {
+    LaunchedEffect(dialog) {
+        if (dialog == "apps") {
             vm.loadInstalledAppsIfNeeded()
             showAppPicker = true
-        }
-    }
-
-    LaunchedEffect(openWifiBypassImmediately) {
-        if (openWifiBypassImmediately) {
+        } else if (dialog == "wifi") {
             vm.loadSavedWifi()
             showWifiBypassDialog = true
         }
     }
 
-    val status = state.status
-    val context = LocalContext.current
-
+    fun matches(keywords: String) = keywords.contains(search.trim(), ignoreCase = true)
+    val sections = listOf(
+        "服务 核心 Root 透明代理 启动 开机 恢复 日志 重载 配置 订阅 YAML DNS 诊断 关于 版本",
+        "应用 范围 分应用 名单 白名单 黑名单 VPN 绕过 共存",
+        "网络 Wi-Fi SSID 休眠 免代理 测速 节点 延迟 URL",
+        "外观 交互 深色 浅色 主题 取色 动态 首页 图表 快捷 操作 OLED",
+        "快捷控制 磁贴 一键 开关 控制中心"
+    )
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+        Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = pagePadding, vertical = 8.dp)
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        SearchField(search, "搜索设置") { search = it }
+        if (!enabled && !state.loading && !state.busy) {
+            Caption("服务设置不可用 · ${state.backendError.orEmpty()}", Modifier.padding(12.dp))
+        }
+        if (matches(sections[0])) {
+            SectionTitle("服务与配置")
+            AppCard {
+                ActionSettingRow(
+                    "配置与订阅", state.profiles.find { it.id == status.activeProfile }?.name ?: "导入或编辑 YAML",
+                    "管理 ›", onProfiles
+                )
+                CardDivider()
+                SwitchSettingRow("开机恢复代理", "沿用关机前的服务状态", status.restoreOnBoot, enabled, vm::setRestoreOnBoot)
+                CardDivider()
+                ActionSettingRow("内核与路由", "Mihomo · TPROXY ${status.tproxyPort} · DNS 由运行配置管理", "重载") {
+                    if (enabled) vm.reloadCore() else vm.showMessage("请等待服务连接")
+                }
+                CardDivider()
+                ActionSettingRow("运行日志", "查看守护进程和内核输出", "诊断 ›", onLogs)
+            }
+        }
+        if (matches(sections[1])) {
+            SectionTitle("应用范围")
+            AppCard {
+                Box(Modifier.padding(12.dp)) {
+                    SegmentedChoiceBar(listOf("all" to "全部", "blacklist" to "黑名单", "whitelist" to "白名单"),
+                        status.appMode, enabled, vm::setAppMode)
+                }
+                ActionSettingRow(
+                    "分应用名单", "排除黑名单 ${state.blacklist.size} 个 · 仅代理白名单 ${state.whitelist.size} 个",
+                    "管理 ›"
+                ) {
+                    if (enabled) {
+                        vm.loadInstalledAppsIfNeeded()
+                        showAppPicker = true
+                    } else vm.showMessage("请等待服务连接")
+                }
+                CardDivider()
+                SwitchSettingRow("绕过 VPN 应用", "与其他 VPN 共存 · 已绕过 ${status.vpnBypassCount} 个",
+                    status.bypassVpnApps, enabled, vm::setBypassVpnApps)
+            }
+        }
+        if (matches(sections[2])) {
+            SectionTitle("网络与检测")
+            AppCard {
+                SwitchSettingRow("Wi-Fi 自动休眠", "连接指定网络时停核，离开后自动恢复",
+                    status.wifiAutoSleep, enabled, vm::setWifiAutoSleep)
+                CardDivider()
+                ActionSettingRow("免代理 Wi-Fi", state.wifiBypassList.joinToString("、").ifBlank { "按 SSID 添加" },
+                    "${state.wifiBypassList.size} 个 ›") {
+                    if (enabled) {
+                        vm.loadSavedWifi()
+                        showWifiBypassDialog = true
+                    } else vm.showMessage("请等待服务连接")
+                }
+                CardDivider()
+                ActionSettingRow("节点测速地址", state.testUrl, "修改") { showTestUrlDialog = true }
+            }
+        }
+        if (matches(sections[3])) {
+            SectionTitle("外观与首页")
+            AppCard {
+                val style = state.appearance
+                Box(Modifier.padding(12.dp)) {
+                    SegmentedChoiceBar(listOf("system" to "系统", "light" to "浅色", "dark" to "深色", "oled" to "纯黑"),
+                        style.mode) { vm.appearance(style.copy(mode = it)) }
+                }
+                if (Build.VERSION.SDK_INT >= 31) {
+                    SwitchSettingRow("动态取色", "使用系统壁纸配色", style.dynamic) {
+                        vm.appearance(style.copy(dynamic = it))
+                    }
+                }
+                SwitchSettingRow("首页流量图", "显示近期前台采样", style.chart) {
+                    vm.appearance(style.copy(chart = it))
+                }
+                CardDivider()
+                ShortcutSettings(style, vm)
+            }
+        }
+        if (matches(sections[4]) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             SectionTitle("快捷控制")
             AppCard {
                 ActionSettingRow(
@@ -105,71 +185,16 @@ fun SettingsScreen(
             }
         }
 
-        SectionTitle("分应用代理")
-        AppCard {
-            ActionSettingRow(
-                title = "编辑白名单 / 黑名单应用",
-                subtitle = "白名单 ${state.whitelist.size} 个 · 黑名单 ${state.blacklist.size} 个（实时生效）",
-                trailingText = "管理 ›",
-                onClick = {
-                    vm.loadInstalledAppsIfNeeded()
-                    showAppPicker = true
-                }
-            )
+        if (matches(sections[0])) {
+            SectionTitle("关于")
+            AppCard {
+                ActionSettingRow("TProxy Meta", "本机 Root 控制端 · 退出后服务继续运行", "v2.0.0") { vm.refreshAll() }
+            }
         }
-
-        SectionTitle("网络与检测")
-        AppCard {
-            ActionSettingRow(
-                title = "不启用服务的 Wi-Fi 列表",
-                subtitle = if (state.wifiBypassList.isEmpty()) {
-                    "未添加免代理 Wi-Fi，可按 SSID 自动休眠"
-                } else {
-                    state.wifiBypassList.joinToString("、")
-                },
-                trailingText = "${state.wifiBypassList.size} 个 ›",
-                onClick = {
-                    vm.loadSavedWifi()
-                    showWifiBypassDialog = true
-                }
-            )
-            CardDivider()
-            ActionSettingRow(
-                title = "节点延迟测速地址",
-                subtitle = state.testUrl,
-                trailingText = "修改",
-                onClick = { showTestUrlDialog = true }
-            )
+        if (sections.take(if (Build.VERSION.SDK_INT >= 33) 5 else 4).none(::matches)) {
+            EmptyPanel("没有匹配的设置", "", "清除搜索") { search = "" }
         }
-
-        SectionTitle("内核与诊断")
-        AppCard {
-            ActionSettingRow(
-                title = "查看守护进程与内核日志",
-                subtitle = "实时排障、查看 TPROXY 规则与 Mihomo 输出",
-                trailingText = "查看 ›",
-                onClick = {
-                    vm.loadLogs()
-                    showLogsDialog = true
-                }
-            )
-            CardDivider()
-            ActionSettingRow(
-                title = "重载 Mihomo 与 iptables 规则",
-                subtitle = "无需重启手机即可强制重新加载当前配置与路由",
-                trailingText = "重载",
-                onClick = { vm.reloadCore() }
-            )
-            CardDivider()
-            ActionSettingRow(
-                title = "底层架构信息",
-                subtitle = "Root 模块 tproxy_meta · Mihomo TPROXY (:${status.tproxyPort}) · 不占 VPN 槽位 · 退出本软件持续生效",
-                trailingText = "v2.0.0",
-                onClick = { vm.refreshAll() }
-            )
-        }
-
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(32.dp))
     }
 
     if (showWifiBypassDialog) {
@@ -177,11 +202,11 @@ fun SettingsScreen(
             state = state,
             onDismiss = {
                 showWifiBypassDialog = false
-                onWifiBypassClosed()
+                onClosed()
             },
             onSave = { selected ->
                 showWifiBypassDialog = false
-                onWifiBypassClosed()
+                onClosed()
                 vm.updateWifiBypassList(selected)
             }
         )
@@ -213,55 +238,16 @@ fun SettingsScreen(
         )
     }
 
-    if (showLogsDialog) {
-        Dialog(
-            onDismissRequest = { showLogsDialog = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Scaffold(
-                topBar = {
-                    TopAppBar(
-                        title = { Text("运行日志") },
-                        navigationIcon = {
-                            IconButton(onClick = { showLogsDialog = false }) {
-                                Icon(Icons.Rounded.Close, "关闭")
-                            }
-                        },
-                        actions = {
-                            IconButton(onClick = { vm.loadLogs() }) {
-                                Icon(Icons.Rounded.Refresh, "刷新")
-                            }
-                        }
-                    )
-                }
-            ) { inner ->
-                Text(
-                    text = state.logs.ifBlank { "暂无日志" },
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp
-                    ),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(inner)
-                        .verticalScroll(rememberScrollState())
-                        .padding(14.dp)
-                )
-            }
-        }
-    }
-
     if (showAppPicker) {
         AppPickerDialog(
             state = state,
             onDismiss = {
                 showAppPicker = false
-                onAppPickerClosed()
+                onClosed()
             },
             onSave = { kind, selected ->
                 showAppPicker = false
-                onAppPickerClosed()
+                onClosed()
                 vm.updateAppList(kind, selected)
             }
         )
@@ -688,4 +674,32 @@ private fun AppIconImage(drawable: Drawable?, modifier: Modifier = Modifier) {
     } else {
         Icon(Icons.Rounded.Android, null, modifier = modifier, tint = MaterialTheme.colorScheme.primary)
     }
+}
+
+val shortcutNames = linkedMapOf("speed" to "一键测速", "add" to "新增规则", "apps" to "应用名单",
+    "wifi" to "免代理 Wi-Fi", "logs" to "运行日志", "profiles" to "配置管理")
+
+@Composable
+private fun ShortcutSettings(style: Appearance, vm: MainViewModel) {
+    var open by remember { mutableStateOf(false) }
+    ActionSettingRow("首页快捷操作", style.shortcuts.mapNotNull { shortcutNames[it] }.joinToString(" · ")
+        .ifEmpty { "已隐藏" }, "编辑 ›") { open = true }
+    if (!open) return
+    var names by remember { mutableStateOf(style.shortcuts) }
+    AlertDialog(
+        onDismissRequest = { open = false },
+        title = { Text("按点选顺序排列") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                shortcutNames.forEach { (key, name) ->
+                    val index = names.indexOf(key)
+                    SwitchSettingRow(if (index < 0) name else "${index + 1}   $name", "", index >= 0) {
+                        names = if (it) names + key else names - key
+                    }
+                }
+            }
+        },
+        confirmButton = { Button(onClick = { vm.appearance(style.copy(shortcuts = names)); open = false }) { Text("保存") } },
+        dismissButton = { TextButton(onClick = { open = false }) { Text("取消") } }
+    )
 }

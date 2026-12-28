@@ -7,8 +7,8 @@ import androidx.lifecycle.viewModelScope
 import io.github.igngserver.tproxymeta.core.*
 import io.github.igngserver.tproxymeta.tile.TProxyTileService
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,7 +21,19 @@ import kotlinx.coroutines.launch
 data class UiState(
     val loading: Boolean = true,
     val busy: Boolean = false,
-    val rootGranted: Boolean = true,
+    val rootGranted: Boolean = false,
+    val backendError: String? = null,
+    val proxyError: String? = null,
+    val trafficError: String? = null,
+    val lastSync: Long = 0L,
+    val serviceAction: String? = null,
+    val appearance: Appearance = Appearance(),
+    val favorites: Set<String> = emptySet(),
+    val pinnedGroup: String = "",
+    val switching: Pair<String, String>? = null,
+    val tested: Int = 0,
+    val testCount: Int = 0,
+    val orderDelays: Map<String, Int?> = emptyMap(),
     val status: DaemonStatus = DaemonStatus(),
     val profiles: List<ProfileMeta> = emptyList(),
     val proxyGroups: List<ProxyGroupInfo> = emptyList(),
@@ -31,6 +43,8 @@ data class UiState(
     val testingNodes: Set<String> = emptySet(),
     val sortNodesByDelay: Boolean = false,
     val traffic: TrafficStats = TrafficStats(),
+    val samples: List<TrafficStats> = emptyList(),
+    val connections: List<ConnectionInfo>? = null,
     val whitelist: Set<String> = emptySet(),
     val blacklist: Set<String> = emptySet(),
     val wifiBypassList: List<String> = emptyList(),
@@ -48,8 +62,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repo = BackendRepository(application.applicationContext)
     private val prefs = application.getSharedPreferences("ui_prefs", Context.MODE_PRIVATE)
 
+    val rules = RuleSession(viewModelScope, repo)
+    private var speedJob: Job? = null
+    private var selectionJob: Job? = null
+    private var fetchGeneration = 0
+    private var observeConnections = false
+    private var refreshing = false
     private val _state = MutableStateFlow(
         UiState(
+            appearance = Appearance(
+                mode = prefs.getString("theme", null) ?: "system",
+                dynamic = prefs.getBoolean("dynamic", false),
+                chart = prefs.getBoolean("chart", true),
+                shortcuts = prefs.getString("shortcuts", null)?.split(",")?.filter { it.isNotBlank() }
+                    ?: Appearance().shortcuts
+            ),
             testUrl = prefs.getString("test_url", "https://www.gstatic.com/generate_204")
                 ?: "https://www.gstatic.com/generate_204"
         )
@@ -78,6 +105,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(testUrl = clean, message = "已更新测速地址") }
     }
 
+    fun appearance(value: Appearance) {
+        prefs.edit().putString("theme", value.mode).putBoolean("dynamic", value.dynamic)
+            .putBoolean("chart", value.chart).putString("shortcuts", value.shortcuts.joinToString(",")).apply()
+        _state.update { it.copy(appearance = value) }
+    }
+
+    fun favorite(name: String) {
+        val cur = state.value
+        val names = if (name in cur.favorites) cur.favorites - name else cur.favorites + name
+        prefs.edit().putStringSet("favorites_${cur.status.activeProfile}", names).apply()
+        _state.update { it.copy(favorites = names) }
+    }
+
+    fun pinGroup(name: String) {
+        val cur = state.value
+        val pin = if (cur.pinnedGroup == name) "" else name
+        prefs.edit().putString("pin_${cur.status.activeProfile}", pin).apply()
+        _state.update { it.copy(pinnedGroup = pin) }
+    }
+
     fun toggleSortNodes() {
         _state.update { it.copy(sortNodesByDelay = !it.sortNodesByDelay) }
     }
@@ -87,76 +134,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshAll() {
-        if (_state.value.busy) return
+        if (state.value.busy || refreshing) return
+        refreshing = true
         viewModelScope.launch {
             _state.update { it.copy(loading = true) }
-            val hasRoot = repo.checkRoot()
-            if (!hasRoot) {
-                _state.update { it.copy(loading = false, rootGranted = false) }
-                stopTrafficPolling()
-                return@launch
-            }
             try {
+                if (!repo.checkRoot()) {
+                    offline("未获得 Root 权限", false)
+                    return@launch
+                }
                 val status = repo.getStatus()
                 val profiles = repo.listProfiles()
                 val wl = repo.getPackages("whitelist")
                 val bl = repo.getPackages("blacklist")
-                val wifiBypass = repo.getWifiBypassList()
-                _state.update {
-                    it.copy(
-                        loading = false,
-                        rootGranted = true,
-                        status = status,
-                        profiles = profiles,
-                        whitelist = wl,
-                        blacklist = bl,
-                        wifiBypassList = wifiBypass
-                    )
-                }
-                if (status.mihomoRunning) {
-                    refreshProxiesInternal(status)
-                    startTrafficPolling()
-                } else {
-                    stopTrafficPolling()
-                    _state.update { it.copy(proxyGroups = emptyList(), nodesMap = emptyMap(), traffic = TrafficStats()) }
-                }
-            } catch (t: Throwable) {
-                _state.update {
-                    it.copy(loading = false, rootGranted = true, message = t.message ?: "刷新失败")
-                }
+                val wifi = repo.getWifiBypassList()
+                _state.update { it.copy(profiles = profiles, whitelist = wl, blacklist = bl, wifiBypassList = wifi) }
+                applyNewStatus(status, reloadProxies = status.mihomoRunning)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                offline(e.message ?: "无法连接 Root 模块", true)
+            } finally {
+                refreshing = false
+                _state.update { it.copy(loading = false) }
             }
         }
+    }
+
+    private fun offline(reason: String, hasRoot: Boolean) {
+        resetRuntime()
+        _state.update { it.copy(rootGranted = hasRoot, backendError = reason) }
     }
 
     fun refreshProxies() {
-        viewModelScope.launch {
-            val status = _state.value.status
-            if (!status.mihomoRunning) return@launch
-            refreshProxiesInternal(status)
-        }
+        val cur = state.value
+        if (!cur.status.mihomoRunning || cur.backendError != null || cur.testingGroup || cur.switching != null) return
+        viewModelScope.launch { refreshProxiesInternal(cur.status) }
     }
 
     private suspend fun refreshProxiesInternal(status: DaemonStatus) {
+        val generation = ++fetchGeneration
         try {
             val (groups, map) = repo.api.getProxies(status.apiPort, status.secret)
-            _state.update { cur ->
-                val validSelected = if (groups.any { it.name == cur.selectedGroupName }) {
-                    cur.selectedGroupName
-                } else {
-                    groups.firstOrNull()?.name ?: ""
-                }
-                cur.copy(
-                    proxyGroups = groups,
-                    nodesMap = map,
-                    selectedGroupName = validSelected
-                )
+            if (generation != fetchGeneration) return
+            val global = map["GLOBAL"]?.takeIf { it.isGroup }?.let {
+                ProxyGroupInfo(it.name, it.type, it.now.orEmpty(), it.all)
             }
-        } catch (_: Throwable) {
+            val ordered = if (global == null) groups else groups + global
+            _state.update { cur ->
+                val selected = listOf(cur.selectedGroupName, cur.pinnedGroup).firstOrNull { name ->
+                    ordered.any { it.name == name }
+                } ?: ordered.firstOrNull()?.name.orEmpty()
+                cur.copy(proxyGroups = ordered, nodesMap = map, selectedGroupName = selected, proxyError = null)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (generation == fetchGeneration) _state.update { it.copy(proxyError = e.message ?: "节点查询失败") }
         }
     }
 
     fun toggleProxy() {
-        runAction {
+        runAction(if (state.value.status.enabled) "正在停止" else "正在启动") {
             val cur = _state.value.status
             val newStatus = if (cur.enabled) repo.stop() else repo.start()
             applyNewStatus(newStatus, reloadProxies = newStatus.mihomoRunning)
@@ -169,9 +208,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun forceStartOnBypassWifi() {
-        runAction {
+        runAction("正在临时开启") {
             val newStatus = repo.forceStart()
             applyNewStatus(newStatus, reloadProxies = newStatus.mihomoRunning)
+            check(newStatus.runtimeState == "active" && newStatus.mihomoRunning) {
+                newStatus.lastError.ifBlank { "尚未确认已临时开启" }
+            }
             showMessage("已在当前 Wi-Fi 临时开启，离开该 Wi-Fi 后自动恢复休眠设置")
         }
     }
@@ -183,10 +225,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun reloadCore() {
-        runAction {
+        runAction("正在重载") {
             val newStatus = repo.reload()
             applyNewStatus(newStatus, reloadProxies = newStatus.mihomoRunning)
-            showMessage("已重载内核与规则")
+            showMessage(if (newStatus.enabled) newStatus.saveReceipt() else "服务未开启")
         }
     }
 
@@ -255,6 +297,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun switchProfile(profileId: String) {
         runAction {
+            rules.protectDraft(state.value.status.activeProfile)
             val newStatus = repo.switchProfile(profileId)
             applyNewStatus(newStatus, reloadProxies = newStatus.mihomoRunning)
             val name = _state.value.profiles.firstOrNull { it.id == profileId }?.name ?: profileId
@@ -266,13 +309,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         runAction {
             val (meta, newStatus) = repo.importFromUrl(name, url, _state.value.status)
             val profiles = repo.listProfiles()
-            _state.update { it.copy(profiles = profiles, status = newStatus) }
+            _state.update { it.copy(profiles = profiles) }
+            applyNewStatus(newStatus, reloadProxies = false)
             showMessage("已导入订阅：${meta.name}")
         }
     }
 
     fun updateSubscription(profile: ProfileMeta) {
         runAction {
+            rules.protectDraft(profile.id)
             val (updated, newStatus) = repo.updateUrlProfile(profile, _state.value.status)
             val profiles = repo.listProfiles()
             _state.update { it.copy(profiles = profiles) }
@@ -298,9 +343,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveEditedProfile(profile: ProfileMeta, rawYaml: String) {
+    fun saveEditedProfile(profile: ProfileMeta, original: String, rawYaml: String, done: (String?) -> Unit) {
         runAction {
-            val newStatus = repo.saveEditedYaml(profile, rawYaml, _state.value.status)
+            val newStatus = try {
+                rules.protectDraft(profile.id)
+                val latest = repo.readProfileRaw(profile.id)
+                check(latest == original || latest == rawYaml) { "原文已变化，请先复制编辑内容后重新读取" }
+                val current = repo.getStatus()
+                val result = if (latest != rawYaml) repo.saveEditedYaml(profile, rawYaml, current, original)
+                    else if (current.enabled && current.activeProfile == profile.id) repo.reload() else current
+                if (result.activeProfile == profile.id) result.saveReceipt()
+                result
+            } catch (e: Exception) {
+                done(e.message ?: "保存失败")
+                throw e
+            }
+            done(null)
             val profiles = repo.listProfiles()
             _state.update { it.copy(profiles = profiles) }
             applyNewStatus(newStatus, reloadProxies = newStatus.mihomoRunning)
@@ -308,8 +366,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun applyRules(profile: ProfileMeta) {
+        runAction {
+            val after = rules.apply(profile)
+            applyNewStatus(after, reloadProxies = after.mihomoRunning)
+            val profiles = repo.listProfiles()
+            _state.update { it.copy(profiles = profiles) }
+        }
+    }
+
     fun deleteProfile(profile: ProfileMeta) {
         runAction {
+            rules.protectDraft(profile.id)
             val newStatus = repo.deleteProfile(profile.id, _state.value.status)
             val profiles = repo.listProfiles()
             _state.update { it.copy(profiles = profiles) }
@@ -320,6 +388,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncFromClashMeta() {
         runAction {
+            rules.state.value.draft?.profileId?.let(rules::protectDraft)
             val count = repo.syncFromClashMeta(_state.value.status)
             val profiles = repo.listProfiles()
             _state.update { it.copy(profiles = profiles) }
@@ -327,80 +396,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectProxyNode(groupName: String, nodeName: String) {
-        viewModelScope.launch {
-            val status = _state.value.status
-            if (!status.mihomoRunning) return@launch
+    fun selectProxyNode(group: String, node: String) {
+        val cur = state.value
+        val status = cur.status
+        if (!status.mihomoRunning || cur.switching != null || cur.busy || cur.loading || cur.backendError != null) return
+        selectionJob = viewModelScope.launch {
+            _state.update { it.copy(switching = group to node) }
             try {
-                val ok = repo.api.selectProxy(status.apiPort, status.secret, groupName, nodeName)
-                if (ok) {
-                    _state.update { cur ->
-                        val updatedGroups = cur.proxyGroups.map {
-                            if (it.name == groupName) it.copy(now = nodeName) else it
-                        }
-                        cur.copy(proxyGroups = updatedGroups)
-                    }
-                    refreshProxiesInternal(status)
-                } else {
-                    showMessage("该策略组不支持手动切换节点")
+                check(repo.api.selectProxy(status.apiPort, status.secret, group, node)) {
+                    "内核拒绝切换，请检查策略组和节点"
                 }
-            } catch (t: Throwable) {
-                showMessage("切换失败：${t.message}")
+                if (state.value.switching != (group to node)) return@launch
+                refreshProxiesInternal(status)
+                check(state.value.proxyError == null && state.value.nodesMap[group]?.now == node) {
+                    "未能确认切换结果，请刷新策略组"
+                }
+                showMessage("已切换至 $node")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showMessage("切换失败 · ${e.message}")
+            } finally {
+                if (isActive) _state.update { it.copy(switching = null) }
             }
         }
     }
 
-    fun testSingleNode(nodeName: String) {
-        viewModelScope.launch {
-            val status = _state.value.status
-            if (!status.mihomoRunning) return@launch
-            _state.update { it.copy(testingNodes = it.testingNodes + nodeName) }
-            val delay = repo.api.testNodeDelay(status.apiPort, status.secret, nodeName, _state.value.testUrl)
-            _state.update { cur ->
-                val updatedMap = cur.nodesMap.toMutableMap()
-                updatedMap[nodeName]?.let { updatedMap[nodeName] = it.copy(delay = delay) }
-                cur.copy(nodesMap = updatedMap, testingNodes = cur.testingNodes - nodeName)
-            }
-        }
-    }
+    fun testSingleNode(name: String) = measure(listOf(name))
 
     fun testCurrentGroup() {
-        viewModelScope.launch {
-            val cur = _state.value
-            val status = cur.status
-            if (!status.mihomoRunning) return@launch
-            val group = cur.proxyGroups.firstOrNull { it.name == cur.selectedGroupName } ?: return@launch
-            _state.update { it.copy(testingGroup = true) }
+        val cur = state.value
+        measure(cur.proxyGroups.firstOrNull { it.name == cur.selectedGroupName }?.all.orEmpty())
+    }
+
+    fun testAll() = measure(state.value.nodesMap.values.filterNot { it.isGroup }.map { it.name })
+
+    fun cancelTests() {
+        speedJob?.cancel()
+        speedJob = null
+        _state.update { it.copy(testingGroup = false, testingNodes = emptySet(), orderDelays = emptyMap()) }
+    }
+
+    private fun measure(candidates: List<String>) {
+        val cur = state.value
+        val status = cur.status
+        if (!status.mihomoRunning || cur.testingGroup || cur.busy || cur.backendError != null) return
+        val names = candidates.distinct().filter { it !in listOf("DIRECT", "REJECT", "REJECT-DROP", "PASS") }
+        if (names.isEmpty()) return showMessage("没有可测速的节点")
+        speedJob = viewModelScope.launch {
+            _state.update {
+                it.copy(testingGroup = true, tested = 0, testCount = names.size,
+                    orderDelays = it.nodesMap.mapValues { entry -> entry.value.delay })
+            }
             try {
-                val groupDelays = repo.api.testGroupDelay(status.apiPort, status.secret, group.name, cur.testUrl)
-                val finalMap = _state.value.nodesMap.toMutableMap()
-                if (groupDelays.isNotEmpty()) {
-                    for ((k, d) in groupDelays) {
-                        finalMap[k]?.let { finalMap[k] = it.copy(delay = d) }
-                    }
-                    // Mark nodes in group not returned by mihomo as timeout
-                    for (nodeName in group.all) {
-                        if (nodeName !in groupDelays && nodeName != "DIRECT" && nodeName != "REJECT") {
-                            finalMap[nodeName]?.let { finalMap[nodeName] = it.copy(delay = -1) }
-                        }
-                    }
-                } else {
-                    // Fallback: parallel per-node test in small batches
-                    val chunks = group.all.chunked(8)
-                    for (chunk in chunks) {
-                        val results = coroutineScope {
-                            chunk.map { n ->
-                                async { n to repo.api.testNodeDelay(status.apiPort, status.secret, n, cur.testUrl) }
-                            }.awaitAll()
-                        }
-                        for ((n, d) in results) {
-                            finalMap[n]?.let { finalMap[n] = it.copy(delay = d) }
+                coroutineScope {
+                    val queue = names.iterator()
+                    // Workers and iterator stay on Main. Only the HTTP calls switch to IO.
+                    repeat(minOf(6, names.size)) {
+                        launch {
+                            while (queue.hasNext()) {
+                                ensureActive()
+                                val name = queue.next()
+                                _state.update { it.copy(testingNodes = it.testingNodes + name) }
+                                val ms = repo.api.testNodeDelay(status.apiPort, status.secret, name, cur.testUrl)
+                                ensureActive()
+                                _state.update { latest ->
+                                    val info = latest.nodesMap[name]
+                                    latest.copy(
+                                        nodesMap = if (info == null) latest.nodesMap else
+                                            latest.nodesMap + (name to info.copy(delay = ms)),
+                                        testingNodes = latest.testingNodes - name,
+                                        tested = latest.tested + 1
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                _state.update { it.copy(nodesMap = finalMap, testingGroup = false) }
-            } catch (t: Throwable) {
-                _state.update { it.copy(testingGroup = false, message = "测速失败：${t.message}") }
+                if (names.size > 1) showMessage("测速结束 · ${names.size} 个节点")
+            } finally {
+                if (isActive) _state.update {
+                    it.copy(testingGroup = false, testingNodes = emptySet(), orderDelays = emptyMap())
+                }
             }
         }
     }
@@ -433,32 +510,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun applyNewStatus(newStatus: DaemonStatus, reloadProxies: Boolean) {
-        _state.update { it.copy(status = newStatus) }
-        TProxyTileService.requestSync(getApplication())
-        if (newStatus.mihomoRunning) {
-            if (reloadProxies) {
-                delay(250)
-                refreshProxiesInternal(newStatus)
+    fun watchConnections(visible: Boolean) {
+        observeConnections = visible
+        if (!visible) _state.update { it.copy(connections = null) }
+    }
+
+    fun closeConnection(id: String) {
+        val cur = state.value
+        if (cur.connections?.none { it.id == id } != false) return showMessage("连接已结束")
+        viewModelScope.launch {
+            try {
+                repo.api.closeConnection(cur.status.apiPort, cur.status.secret, id)
+                showMessage("已请求关闭连接")
+            } catch (e: Exception) {
+                showMessage(e.message ?: "关闭连接失败")
             }
-            startTrafficPolling()
-        } else {
-            stopTrafficPolling()
-            _state.update { it.copy(proxyGroups = emptyList(), nodesMap = emptyMap(), traffic = TrafficStats()) }
         }
     }
 
-    private fun runAction(block: suspend () -> Unit) {
-        if (_state.value.busy || _state.value.loading) return
+    private fun resetRuntime() {
+        fetchGeneration++
+        selectionJob?.cancel()
+        cancelTests()
+        stopTrafficPolling()
+        _state.update {
+            it.copy(proxyGroups = emptyList(), nodesMap = emptyMap(), switching = null,
+                proxyError = null, trafficError = null, traffic = TrafficStats(),
+                samples = emptyList(), connections = null)
+        }
+    }
+
+    private suspend fun applyNewStatus(newStatus: DaemonStatus, reloadProxies: Boolean) {
+        val old = state.value.status
+        val changed = old.activeProfile != newStatus.activeProfile
+        val restarted = changed || old.mihomoPid != newStatus.mihomoPid ||
+            old.mihomoRunning != newStatus.mihomoRunning || old.apiPort != newStatus.apiPort
+        if (restarted || !newStatus.mihomoRunning) resetRuntime()
+        val id = newStatus.activeProfile
+        _state.update {
+            it.copy(status = newStatus, lastSync = System.currentTimeMillis(), rootGranted = true, backendError = null,
+                favorites = prefs.getStringSet("favorites_$id", emptySet()).orEmpty(),
+                pinnedGroup = prefs.getString("pin_$id", "").orEmpty(),
+                selectedGroupName = if (changed) "" else it.selectedGroupName)
+        }
+        TProxyTileService.requestSync(getApplication())
+        if (newStatus.mihomoRunning) {
+            startTrafficPolling()
+            if (reloadProxies || restarted) {
+                if (restarted) delay(250)
+                refreshProxiesInternal(newStatus)
+            }
+        }
+    }
+
+    private fun runAction(serviceAction: String? = null, block: suspend () -> Unit) {
+        if (state.value.busy || state.value.loading) return
+        if (state.value.backendError != null || !state.value.rootGranted) return showMessage("请先重新连接 Root 模块")
         viewModelScope.launch {
-            _state.update { it.copy(busy = true) }
+            _state.update { it.copy(busy = true, serviceAction = serviceAction) }
             try {
                 block()
-            } catch (t: Throwable) {
-                _state.update { it.copy(message = t.message ?: "操作失败") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showMessage(e.message ?: "操作失败")
                 runCatching { applyNewStatus(repo.getStatus(), reloadProxies = true) }
+                    .onFailure { offline(it.message ?: "无法连接 Root 模块", true) }
             } finally {
-                _state.update { it.copy(busy = false) }
+                _state.update { it.copy(busy = false, serviceAction = null) }
             }
         }
     }
@@ -476,11 +595,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delay(10_000)
                 val before = _state.value
                 if (!before.rootGranted || before.loading || before.busy) continue
-                val latest = runCatching { repo.getStatus() }.getOrNull() ?: continue
+                val latest = runCatching { repo.getStatus() }.getOrNull()
                 val current = _state.value
                 if (!foreground || current.busy || current.loading || current.status != before.status) continue
-                if (latest != current.status) {
-                    applyNewStatus(latest, reloadProxies = latest.mihomoPid != current.status.mihomoPid)
+                if (latest == null) {
+                    offline("暂时无法读取模块状态", true)
+                } else if (latest != current.status || current.backendError != null) {
+                    applyNewStatus(latest, reloadProxies = true)
+                } else {
+                    _state.update { it.copy(lastSync = System.currentTimeMillis()) }
                 }
             }
         }
@@ -492,13 +615,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prevUpTotal = 0L
         prevDownTotal = 0L
         prevTrafficTs = 0L
+        _state.update { it.copy(samples = emptyList(), connections = null) }
         trafficJob = viewModelScope.launch {
             while (isActive) {
                 val st = _state.value.status
                 if (!st.mihomoRunning) break
                 try {
-                    val snap = repo.api.getConnectionsSummary(st.apiPort, st.secret)
-                    val now = System.currentTimeMillis()
+                    val details = observeConnections
+                    val snapshot = repo.api.connections(st.apiPort, st.secret, details)
+                    val snap = snapshot.totals
+                    val now = android.os.SystemClock.elapsedRealtime()
                     var upSpeed = 0L
                     var downSpeed = 0L
                     if (prevTrafficTs > 0 && now > prevTrafficTs) {
@@ -511,12 +637,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     prevUpTotal = snap.upTotal
                     prevDownTotal = snap.downTotal
                     prevTrafficTs = now
+                    val sample = snap.copy(upSpeed = upSpeed, downSpeed = downSpeed)
                     _state.update {
-                        it.copy(
-                            traffic = snap.copy(upSpeed = upSpeed, downSpeed = downSpeed)
-                        )
+                        it.copy(traffic = sample, samples = (it.samples + sample).takeLast(48), trafficError = null,
+                            connections = if (details && observeConnections) stableConnections(it.connections, snapshot.items) else null)
                     }
-                } catch (_: Throwable) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _state.update { it.copy(trafficError = e.message ?: "无法读取流量", connections = null) }
                 }
                 delay(1500)
             }
