@@ -4,6 +4,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 data class ExecResult(
     val exitCode: Int,
@@ -41,65 +43,42 @@ object RootShell {
 
     suspend fun exec(cmd: String, stdin: String? = null, timeoutMs: Long = 20_000): ExecResult =
         withContext(Dispatchers.IO) {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            fun remaining() = (deadline - System.nanoTime()).coerceAtLeast(0)
             var process: Process? = null
             try {
-                process = ProcessBuilder("su", "-c", cmd).start()
-                val proc = process
-
-                val outBuf = ByteArrayOutputStream()
-                val errBuf = ByteArrayOutputStream()
-
-                val outThread = Thread {
+                val proc = ProcessBuilder("su", "-c", cmd).start()
+                process = proc
+                val out = ByteArrayOutputStream()
+                val err = ByteArrayOutputStream()
+                val ioFailed = AtomicBoolean()
+                fun pump(block: () -> Unit) = thread(isDaemon = true) {
                     try {
-                        proc.inputStream.copyTo(outBuf)
-                    } catch (_: Throwable) {
+                        block()
+                    } catch (_: java.io.IOException) {
+                        ioFailed.set(true)
                     }
                 }
-                val errThread = Thread {
-                    try {
-                        proc.errorStream.copyTo(errBuf)
-                    } catch (_: Throwable) {
-                    }
-                }
-                outThread.start()
-                errThread.start()
-
-                if (stdin != null) {
-                    val inThread = Thread {
-                        try {
-                            proc.outputStream.use { os ->
-                                os.write(stdin.toByteArray(Charsets.UTF_8))
-                                os.flush()
-                            }
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    inThread.start()
-                    inThread.join(timeoutMs)
-                } else {
-                    try {
-                        proc.outputStream.close()
-                    } catch (_: Throwable) {
-                    }
-                }
-
-                val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-                if (!finished) {
-                    proc.destroyForcibly()
-                    return@withContext ExecResult(-1, "", "Command timed out")
-                }
-
-                outThread.join(3_000)
-                errThread.join(3_000)
-
-                ExecResult(
-                    exitCode = proc.exitValue(),
-                    stdout = outBuf.toString(Charsets.UTF_8.name()),
-                    stderr = errBuf.toString(Charsets.UTF_8.name())
+                val streams = listOf(
+                    pump { proc.inputStream.use { it.copyTo(out) } },
+                    pump { proc.errorStream.use { it.copyTo(err) } },
+                    pump { proc.outputStream.use { if (stdin != null) it.write(stdin.toByteArray()) } }
                 )
-            } catch (t: Throwable) {
+                if (!proc.waitFor(remaining(), TimeUnit.NANOSECONDS)) {
+                    proc.destroyForcibly()
+                    return@withContext ExecResult(-1, "", "Root 命令超时，请刷新运行状态")
+                }
+                for (stream in streams) {
+                    TimeUnit.NANOSECONDS.timedJoin(stream, remaining())
+                    if (stream.isAlive) return@withContext ExecResult(-1, "", "Root 数据传输超时")
+                }
+                if (proc.exitValue() == 0 && ioFailed.get()) {
+                    return@withContext ExecResult(-1, "", "Root 数据传输不完整")
+                }
+                ExecResult(proc.exitValue(), out.toString("UTF-8"), err.toString("UTF-8"))
+            } catch (e: Exception) {
                 process?.destroyForcibly()
-                ExecResult(-1, "", t.message ?: t.javaClass.simpleName)
+                ExecResult(-1, "", e.message ?: e.javaClass.simpleName)
             }
         }
 }

@@ -34,10 +34,18 @@ class BackendRepository(private val context: Context) {
         parseCtlStatus(RootShell.ctl("set", key, value))
 
     suspend fun setProxyMode(status: DaemonStatus, mode: String): DaemonStatus {
+        require(mode in setOf("rule", "global", "direct"))
+        // New modules change both the live controller and state under the same lock.
+        if (status.protocol >= 2) return setSetting("PROXY_MODE", mode)
         if (status.mihomoRunning) {
             check(api.setMode(status.apiPort, status.secret, mode)) { "内核拒绝切换模式，已保留原设置" }
         }
-        return setSetting("PROXY_MODE", mode)
+        return try {
+            setSetting("PROXY_MODE", mode)
+        } catch (e: Exception) {
+            if (status.mihomoRunning) api.setMode(status.apiPort, status.secret, status.proxyMode)
+            throw e
+        }
     }
 
     suspend fun switchProfile(profileId: String): DaemonStatus =
@@ -121,7 +129,7 @@ class BackendRepository(private val context: Context) {
         val list = listProfiles().map { if (it.id == profile.id) updated else it }
         saveProfilesList(list)
 
-        val newStatus = if (status.activeProfile == profile.id && status.enabled) {
+        val newStatus = if (status.protocol < 2 && status.activeProfile == profile.id && status.enabled) {
             reload()
         } else {
             getStatus()
@@ -159,7 +167,7 @@ class BackendRepository(private val context: Context) {
             if (it.id == profile.id) it.copy(updatedAt = System.currentTimeMillis()) else it
         }
         saveProfilesList(list)
-        return if (status.activeProfile == profile.id && status.enabled) reload() else getStatus()
+        return if (status.protocol < 2 && status.activeProfile == profile.id && status.enabled) reload() else getStatus()
     }
 
     suspend fun deleteProfile(profileId: String, status: DaemonStatus): DaemonStatus {
@@ -203,12 +211,27 @@ class BackendRepository(private val context: Context) {
         return importedCount
     }
 
+    suspend fun setDualStack(profileId: String, enabled: Boolean): DaemonStatus {
+        val status = getStatus()
+        check(status.protocol >= 2) { "请更新 Root 模块后再启用双栈" }
+        val raw = readProfileRaw(profileId)
+        writeAndValidateProfile(profileId, raw, status, expectedRaw = raw, dualStack = enabled)
+        return getStatus()
+    }
+
     private suspend fun writeAndValidateProfile(
         id: String,
         rawYaml: String,
         status: DaemonStatus,
-        expectedRaw: String? = null
+        expectedRaw: String? = null,
+        dualStack: Boolean? = null
     ) {
+        // Keep per-profile capabilities on subscription refresh, including inactive profiles.
+        val useDualStack = dualStack ?: (status.protocol >= 2 &&
+            RootShell.ctl("profile-ipv6", id).let {
+                check(it.isSuccess) { "无法读取配置的双栈策略" }
+                it.stdout.trim() == "dual"
+            })
         val compiled = withContext(Dispatchers.Default) {
             ConfigCompiler.compileForTproxy(
                 rawYaml = rawYaml,
@@ -216,7 +239,8 @@ class BackendRepository(private val context: Context) {
                 proxyMode = status.proxyMode,
                 tproxyPort = status.tproxyPort,
                 mixedPort = status.mixedPort,
-                apiPort = status.apiPort
+                apiPort = status.apiPort,
+                dualStack = useDualStack
             )
         }
         val stage = "stage_" + UUID.randomUUID().toString()
@@ -225,16 +249,19 @@ class BackendRepository(private val context: Context) {
                 val res = RootShell.ctl("write-profile", stage, kind, stdin = data)
                 check(res.isSuccess) { res.stderr.ifBlank { "暂存配置失败" } }
             }
-            // Compilation and the two stage writes can take seconds. Recheck the editor's
-            // baseline as late as the existing ctl interface permits, before replacing the file.
+            // Protocol 2 compares the exact editor baseline under the same lock as promotion.
             if (expectedRaw != null) {
-                check(readProfileRaw(id) == expectedRaw) { "原配置已变化，请复制草稿后重新读取" }
+                if (status.protocol >= 2) {
+                    val saved = RootShell.ctl("write-profile", stage, "expected", stdin = expectedRaw)
+                    check(saved.isSuccess) { "暂存原配置失败" }
+                } else {
+                    check(readProfileRaw(id) == expectedRaw) { "原配置已变化，请复制草稿后重新读取" }
+                }
             }
-            val result = RootShell.ctl("commit-profile", id, stage)
+            val result = RootShell.ctl("commit-profile", id, stage, timeoutMs = 60_000)
             check(result.isSuccess) {
-                val detail = (result.stdout + "\n" + result.stderr).lineSequence()
-                    .filter { it.isNotBlank() }.toList().takeLast(3).joinToString("\n")
-                "Mihomo 配置校验或保存失败\n$detail"
+                if (status.protocol >= 2) result.stderr.trim().ifBlank { "Mihomo 配置校验或保存失败" }
+                else "Mihomo 配置校验或保存失败"
             }
         } catch (e: Exception) {
             RootShell.ctl("delete-profile", stage)
@@ -244,7 +271,7 @@ class BackendRepository(private val context: Context) {
 
     suspend fun getPackages(kind: String): Set<String> {
         val res = RootShell.ctl("get-packages", kind)
-        if (!res.isSuccess) return emptySet()
+        check(res.isSuccess) { "读取分应用策略失败" }
         return res.stdout.lines()
             .map { it.substringBefore("#").trim() }
             .filter { it.isNotEmpty() }
@@ -252,6 +279,7 @@ class BackendRepository(private val context: Context) {
     }
 
     suspend fun savePackages(kind: String, packages: Set<String>): DaemonStatus {
+        require(packages.all { it.matches(Regex("[a-zA-Z0-9_.]+(@[0-9]+)?")) })
         val content = packages.sorted().joinToString("\n") + "\n"
         return parseCtlStatus(RootShell.ctl("set-packages", kind, stdin = content))
     }
@@ -269,6 +297,7 @@ class BackendRepository(private val context: Context) {
     }
 
     suspend fun saveWifiBypassList(ssids: List<String>): DaemonStatus {
+        require(ssids.none { it.contains('\n') || it.contains('\u0000') })
         val cleaned = ssids.map { it.trimEnd('\r') }.filter { it.isNotBlank() }.distinct()
         val content = if (cleaned.isEmpty()) "" else cleaned.joinToString("\n") + "\n"
         return parseCtlStatus(RootShell.ctl("set-wifi-bypass", stdin = content))
@@ -281,6 +310,80 @@ class BackendRepository(private val context: Context) {
             .map { it.trimEnd('\r') }
             .filter { it.isNotBlank() }
             .distinct()
+    }
+
+    /** Suggestions only. The caller must display shared UID peers before saving "native". */
+    suspend fun messagingCandidates(
+        packages: Set<String> = setOf("com.tencent.mm", "com.google.android.gms")
+    ): Map<String, List<AppIdentity>> = packages.associateWith { appIdentities(it) }
+
+    suspend fun appIdentities(packageName: String): List<AppIdentity> {
+        require(packageName.matches(Regex("[a-zA-Z0-9_.]+")))
+        val result = RootShell.ctl("uid-info", packageName)
+        check(result.isSuccess) { "无法查询用户及共享 UID" }
+        return result.stdout.lineSequence().filter { it.isNotBlank() }.map {
+            val (user, uid, packages) = it.split(' ', limit = 3)
+            AppIdentity(user.toInt(), uid.toInt(), packages.split(',').toSet())
+        }.toList()
+    }
+
+    suspend fun getWifiPins(): Map<String, Set<String>> {
+        val result = RootShell.ctl("get-wifi-pins")
+        check(result.isSuccess) { "无法读取 Wi-Fi 限制" }
+        return result.stdout.lines().filter { '\t' in it }
+            .groupBy({ it.substringAfter('\t') }, { it.substringBefore('\t') })
+            .mapValues { it.value.toSet() }
+    }
+
+    suspend fun saveWifiPins(pins: Map<String, Set<String>>): DaemonStatus {
+        val mac = Regex("(?i)([a-f0-9]{2}:){5}[a-f0-9]{2}")
+        val content = buildString {
+            pins.forEach { (ssid, addresses) ->
+                require(ssid.isNotBlank() && ssid.none { it.isISOControl() })
+                addresses.forEach { address ->
+                    require(mac.matches(address))
+                    append(address.lowercase()).append('\t').appendLine(ssid)
+                }
+            }
+        }
+        return parseCtlStatus(RootShell.ctl("set-wifi-pins", stdin = content))
+    }
+
+    /** Counters aggregate packets since the last table update. They do not prove DNS origin. */
+    suspend fun diagnostics(uid: Int? = null): NetworkDiagnostics {
+        require(uid == null || uid >= 0)
+        val result = RootShell.ctl("diagnostics", uid?.toString().orEmpty())
+        check(result.isSuccess) { "诊断不可用，请检查 Root 模块版本" }
+        val j = JSONObject(result.stdout)
+        fun hits(key: String) = if (j.isNull(key)) null else j.getLong(key)
+        val transport = j.getString("transport")
+        return NetworkDiagnostics(
+            phase = j.getString("phase"),
+            coreAlive = j.getBoolean("coreAlive"),
+            listenersReady = j.getBoolean("listenersReady"),
+            rulesIntact = j.getBoolean("rulesIntact"),
+            takeoverActive = j.getBoolean("takeoverActive"),
+            guardAttached = j.getBoolean("guardAttached"),
+            flowTracking = j.getBoolean("flowTracking"),
+            transport = transport,
+            validated = if (transport == "unknown") null else j.getBoolean("validated"),
+            vpnObserved = if (transport == "unknown") null else j.getBoolean("vpnObserved"),
+            dnsMode = j.getString("dnsMode"),
+            ipv6Mode = j.getString("ipv6Mode"),
+            ipv4Route = j.optString("ipv4Route", "unknown"),
+            ipv6Route = j.optString("ipv6Route", "unknown"),
+            iptablesBackend = j.optString("iptablesBackend", "unknown"),
+            fwmark = j.getString("fwmark"),
+            priority = j.getInt("priority"),
+            table = j.getInt("table"),
+            coreAt = j.getLong("coreAt"),
+            reloadAt = j.optLong("reloadAt", 0),
+            networkAt = j.getLong("networkAt"),
+            rulesAt = j.getLong("rulesAt"),
+            ipv4ReturnHits = hits("ipv4ReturnHits"),
+            natReturnHits = hits("natReturnHits"),
+            ipv6ReturnHits = hits("ipv6ReturnHits")
+        )
     }
 
     suspend fun getLogs(): String {
@@ -349,7 +452,18 @@ class BackendRepository(private val context: Context) {
             apiPort = j.optInt("apiPort", 19093),
             mixedPort = j.optInt("mixedPort", 7890),
             tproxyPort = j.optInt("tproxyPort", 7893),
-            lastError = j.optString("lastError", "")
+            lastError = j.optString("lastError", ""),
+            protocol = j.optInt("protocol", 1),
+            phase = j.optString("phase", j.optString("runtimeState", "unknown")),
+            listenersReady = if (j.isNull("listenersReady")) null else j.getBoolean("listenersReady"),
+            takeoverActive = if (j.isNull("takeoverActive")) null else j.getBoolean("takeoverActive"),
+            transport = j.optString("transport", "unknown"),
+            validated = if (j.isNull("validated") || j.optString("transport") == "unknown") null else j.getBoolean("validated"),
+            ipv6Mode = j.optString("ipv6Mode", "fallback"),
+            dnsMode = j.optString("dnsMode", "unknown"),
+            failurePolicy = j.optString("failurePolicy", "direct"),
+            wifiSleepMode = j.optString("wifiSleepMode", "deep"),
+            nativeCount = j.optInt("nativeCount", 0)
         )
     }
 
