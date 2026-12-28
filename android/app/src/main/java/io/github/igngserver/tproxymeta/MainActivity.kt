@@ -137,7 +137,13 @@ private fun TProxyMetaApp(activity: MainActivity, vm: MainViewModel = viewModel(
                             Text(if (current == MainTab.Home) "TProxy Meta" else current.title)
                         }
                         val actions: @Composable RowScope.() -> Unit = {
-                            if (state.busy || state.loading) {
+                            if (current == MainTab.Monitor && monitorPage == "diagnostics") {
+                                val diagnostics by vm.diagnostics.state.collectAsStateWithLifecycle()
+                                IconButton(onClick = vm.diagnostics::refresh,
+                                    enabled = !diagnostics.loading && !diagnostics.invalid) {
+                                    Icon(Icons.Rounded.Refresh, "刷新网络诊断")
+                                }
+                            } else if (state.busy || state.loading) {
                                 CircularProgressIndicator(Modifier.padding(14.dp).size(20.dp), strokeWidth = 2.dp)
                             } else {
                                 IconButton(onClick = { vm.refreshAll() }) { Icon(Icons.Rounded.Refresh, "刷新状态") }
@@ -184,7 +190,7 @@ private fun TProxyMetaApp(activity: MainActivity, vm: MainViewModel = viewModel(
                                             onPage = { monitorPage = it }, onAdd = ::addRule)
                                         MainTab.Settings -> SettingsScreen(state, vm, settingsDialog,
                                             onClosed = { settingsDialog = "" },
-                                            onProfiles = { openProxies("profiles") }, onLogs = { openMonitor("logs") })
+                                            onProfiles = { openProxies("profiles") }, onMonitor = ::openMonitor)
                                     }
                                 }
                             }

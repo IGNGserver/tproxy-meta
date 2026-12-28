@@ -58,10 +58,15 @@ fun MonitorScreen(
     }
 
     Column(Modifier.fillMaxSize().padding(horizontal = pagePadding)) {
-        SegmentedChoiceBar(listOf("connections" to "连接", "traffic" to "流量", "sources" to "来源", "logs" to "日志"),
+        SegmentedChoiceBar(listOf("connections" to "连接", "traffic" to "流量", "sources" to "来源",
+            "diagnostics" to "诊断", "logs" to "日志"),
             page) {
             frozen = null
             onPage(it)
+        }
+        if (page == "diagnostics") {
+            DiagnosticsPanel(vm.diagnostics)
+            return@Column
         }
         if (page == "logs") {
             LogsPanel(state, vm)

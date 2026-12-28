@@ -82,6 +82,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
+    internal val diagnostics = DiagnosticsSession(viewModelScope, repo::diagnostics) { uid ->
+        repo.api.observedPaths(state.value.status, uid)
+    }
+    internal val native = NativeSession(
+        viewModelScope,
+        read = { repo.getPackages("native") },
+        write = { repo.savePackages("native", it) },
+        suggestions = { repo.messagingCandidates() },
+        lookup = repo::appIdentities
+    )
 
     private var trafficJob: Job? = null
     private var prevUpTotal = 0L
@@ -500,6 +510,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             applyNewStatus(newStatus, reloadProxies = false)
             showMessage("已更新${if (kind == "whitelist") "白名单" else "黑名单"} (${packages.size} 个应用)")
+        }
+    }
+
+    fun saveNativeList() {
+        runAction {
+            val status = native.save() ?: return@runAction
+            applyNewStatus(status, reloadProxies = false)
+            showMessage("已保存原生直通名单")
         }
     }
 

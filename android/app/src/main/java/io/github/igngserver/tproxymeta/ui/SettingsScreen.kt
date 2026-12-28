@@ -41,7 +41,7 @@ fun SettingsScreen(
     dialog: String,
     onClosed: () -> Unit,
     onProfiles: () -> Unit,
-    onLogs: () -> Unit
+    onMonitor: (String) -> Unit
 ) {
     var showAppPicker by remember { mutableStateOf(false) }
     var showWifiBypassDialog by remember { mutableStateOf(false) }
@@ -65,8 +65,8 @@ fun SettingsScreen(
 
     fun matches(keywords: String) = keywords.contains(search.trim(), ignoreCase = true)
     val sections = listOf(
-        "服务 核心 Root 透明代理 启动 开机 恢复 日志 重载 配置 订阅 YAML DNS 诊断 关于 版本",
-        "应用 范围 分应用 名单 白名单 黑名单 VPN 绕过 共存",
+        "服务 核心 Root 透明代理 启动 开机 恢复 日志 重载 配置 订阅 YAML DNS 网络诊断 路由 UID 关于 版本",
+        "应用 范围 分应用 名单 白名单 黑名单 VPN 绕过 共存 native 原生直通名单 微信 推送 UID 分身",
         "网络 Wi-Fi SSID 休眠 免代理 测速 节点 延迟 URL",
         "外观 交互 深色 浅色 主题 取色 动态 首页 图表 快捷 操作 OLED",
         "快捷控制 磁贴 一键 开关 控制中心"
@@ -92,7 +92,9 @@ fun SettingsScreen(
                     if (enabled) vm.reloadCore() else vm.showMessage("请等待服务连接")
                 }
                 CardDivider()
-                ActionSettingRow("运行日志", "查看守护进程和内核输出", "诊断 ›", onLogs)
+                ActionSettingRow("网络诊断", "接管状态、路由与 UID 连接路径", "查看 ›") { onMonitor("diagnostics") }
+                CardDivider()
+                ActionSettingRow("运行日志", "查看守护进程和核心事件", "查看 ›") { onMonitor("logs") }
             }
         }
         if (matches(sections[1])) {
@@ -110,6 +112,11 @@ fun SettingsScreen(
                         vm.loadInstalledAppsIfNeeded()
                         showAppPicker = true
                     } else vm.showMessage("请等待服务连接")
+                }
+                CardDivider()
+                ActionSettingRow("原生直通名单", "不经过核心，优先于黑白名单",
+                    if (status.protocol >= 2) "${status.nativeCount} 个 ›" else "管理 ›") {
+                    vm.native.open()
                 }
                 CardDivider()
                 SwitchSettingRow("绕过 VPN 应用", "与其他 VPN 共存 · 已绕过 ${status.vpnBypassCount} 个",
@@ -196,6 +203,8 @@ fun SettingsScreen(
         }
         Spacer(Modifier.height(32.dp))
     }
+
+    NativePickerDialog(state, vm)
 
     if (showWifiBypassDialog) {
         WifiBypassDialog(
@@ -652,7 +661,7 @@ private fun AppPickerDialog(
 }
 
 @Composable
-private fun AppIconImage(drawable: Drawable?, modifier: Modifier = Modifier) {
+internal fun AppIconImage(drawable: Drawable?, modifier: Modifier = Modifier) {
     val bmp = remember(drawable) {
         if (drawable == null) null
         else {
