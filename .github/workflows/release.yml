@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Check tag matches version
+        run: |
+          set -euo pipefail
+          version=$(sed -n -E "s/.*versionName = \"([^\"]+)\".*/\1/p" android/app/build.gradle.kts | head -1)
+          module_version=$(awk -F= "/^version=/{print \$2; exit}" module/module.prop)
+          echo "app=$version module=$module_version tag=$GITHUB_REF_NAME"
+          test "v$version" = "$GITHUB_REF_NAME"
+          test "$module_version" = "$version"
+
+      - name: Decode signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_BASE64"
+          echo "$KEYSTORE_BASE64" | base64 -d > android/release.jks
+
+      - name: Build release APK
+        env:
+          SIGNING_STORE_FILE: release.jks
+          SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          (cd android && ./gradlew --no-daemon assembleRelease)
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs android/app/build/outputs/apk/release/app-release.apk | grep -q "CN=IGNGserver"
+
+      - name: Build module zip with mihomo
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/mihomo.gz https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-android-arm64-v8-v1.19.36.gz
+          gzip -dc /tmp/mihomo.gz > /tmp/mihomo
+          bash scripts/build_module.sh /tmp/mihomo
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/TProxyMeta-v${version}.apk"
+          ls -l dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" dist/* --title "TProxy Meta ${GITHUB_REF_NAME}" --generate-notes
