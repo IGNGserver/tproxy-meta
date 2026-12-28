@@ -195,7 +195,7 @@ fun SettingsScreen(
         if (matches(sections[0])) {
             SectionTitle("关于")
             AppCard {
-                ActionSettingRow("TProxy Meta", "本机 Root 控制端 · 退出后服务继续运行", "v2.0.0") { vm.refreshAll() }
+                ActionSettingRow("TProxy Meta", "本机 Root 控制端 · 退出后服务继续运行", "v2.1.0") { vm.refreshAll() }
             }
         }
         if (sections.take(if (Build.VERSION.SDK_INT >= 33) 5 else 4).none(::matches)) {
