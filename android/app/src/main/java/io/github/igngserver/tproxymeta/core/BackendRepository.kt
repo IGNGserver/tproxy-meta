@@ -151,9 +151,10 @@ class BackendRepository(private val context: Context) {
     suspend fun saveEditedYaml(
         profile: ProfileMeta,
         rawYaml: String,
-        status: DaemonStatus
+        status: DaemonStatus,
+        expectedRaw: String
     ): DaemonStatus {
-        writeAndValidateProfile(profile.id, rawYaml, status)
+        writeAndValidateProfile(profile.id, rawYaml, status, expectedRaw)
         val list = listProfiles().map {
             if (it.id == profile.id) it.copy(updatedAt = System.currentTimeMillis()) else it
         }
@@ -202,7 +203,12 @@ class BackendRepository(private val context: Context) {
         return importedCount
     }
 
-    private suspend fun writeAndValidateProfile(id: String, rawYaml: String, status: DaemonStatus) {
+    private suspend fun writeAndValidateProfile(
+        id: String,
+        rawYaml: String,
+        status: DaemonStatus,
+        expectedRaw: String? = null
+    ) {
         val compiled = withContext(Dispatchers.Default) {
             ConfigCompiler.compileForTproxy(
                 rawYaml = rawYaml,
@@ -218,6 +224,11 @@ class BackendRepository(private val context: Context) {
             for ((kind, data) in listOf("raw" to rawYaml, "runtime" to compiled)) {
                 val res = RootShell.ctl("write-profile", stage, kind, stdin = data)
                 check(res.isSuccess) { res.stderr.ifBlank { "暂存配置失败" } }
+            }
+            // Compilation and the two stage writes can take seconds. Recheck the editor's
+            // baseline as late as the existing ctl interface permits, before replacing the file.
+            if (expectedRaw != null) {
+                check(readProfileRaw(id) == expectedRaw) { "原配置已变化，请复制草稿后重新读取" }
             }
             val result = RootShell.ctl("commit-profile", id, stage)
             check(result.isSuccess) {

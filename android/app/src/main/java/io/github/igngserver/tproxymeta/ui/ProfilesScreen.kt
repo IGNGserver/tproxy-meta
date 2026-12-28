@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -28,7 +29,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.igngserver.tproxymeta.core.ProfileMeta
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.first
 
 @Composable
 fun ProfilesScreen(
@@ -41,31 +46,39 @@ fun ProfilesScreen(
     var showAddUrlDialog by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<ProfileMeta?>(null) }
     var editingYamlText by remember { mutableStateOf("") }
+    var original by remember { mutableStateOf("") }
+    var editorError by remember { mutableStateOf<String?>(null) }
     var loadingEditor by remember { mutableStateOf(false) }
+    var pendingUpdate by remember { mutableStateOf<ProfileMeta?>(null) }
     var pendingDelete by remember { mutableStateOf<ProfileMeta?>(null) }
+
+    val profilesList = rememberLazyListState()
+    ScrollToTop { profilesList.animateScrollToItem(0) }
+    val disabled = state.busy || state.loading || !state.rootGranted || state.backendError != null
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri != null) {
+        if (uri != null) scope.launch {
             try {
-                var fileName = "本地配置"
-                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (cursor.moveToFirst() && idx >= 0) {
-                        fileName = cursor.getString(idx)
-                            .removeSuffix(".yaml")
-                            .removeSuffix(".yml")
-                    }
+                val (fileName, content) = withContext(Dispatchers.IO) {
+                    val resolver = context.contentResolver
+                    val name = resolver.query(uri, null, null, null, null)?.use { cursor ->
+                        val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
+                    }?.removeSuffix(".yaml")?.removeSuffix(".yml") ?: "本地配置"
+                    val yaml = resolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    name to yaml
                 }
-                val content = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                 if (!content.isNullOrBlank()) {
+                    // The document picker also resumes the activity and refreshes the daemon status.
+                    vm.state.first { !it.loading && !it.busy }
                     vm.importLocalYaml(fileName, content)
-                } else {
-                    vm.showMessage("所选文件内容为空")
-                }
-            } catch (t: Throwable) {
-                vm.showMessage("读取文件失败：${t.message}")
+                } else vm.showMessage("所选文件内容为空")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                vm.showMessage("读取文件失败 · ${e.message}")
             }
         }
     }
@@ -80,7 +93,7 @@ fun ProfilesScreen(
         ) {
             Button(
                 onClick = { showAddUrlDialog = true },
-                enabled = !state.busy && state.rootGranted,
+                enabled = !disabled,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(vertical = 10.dp)
@@ -91,7 +104,7 @@ fun ProfilesScreen(
             }
             FilledTonalButton(
                 onClick = { filePicker.launch(arrayOf("*/*")) },
-                enabled = !state.busy && state.rootGranted,
+                enabled = !disabled,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(vertical = 10.dp)
@@ -102,7 +115,7 @@ fun ProfilesScreen(
             }
             FilledTonalIconButton(
                 onClick = { vm.syncFromClashMeta() },
-                enabled = !state.busy && state.rootGranted,
+                enabled = !disabled,
                 shape = RoundedCornerShape(14.dp)
             ) {
                 Icon(Icons.Rounded.Sync, contentDescription = "从 Clash Meta 同步")
@@ -115,6 +128,7 @@ fun ProfilesScreen(
             }
         } else {
             LazyColumn(
+                state = profilesList,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize()
@@ -124,19 +138,21 @@ fun ProfilesScreen(
                     ProfileCard(
                         profile = profile,
                         active = isActive,
-                        busy = state.busy,
+                        busy = disabled,
                         onSelect = {
                             if (!isActive) vm.switchProfile(profile.id)
                         },
-                        onUpdate = { vm.updateSubscription(profile) },
+                        onUpdate = { pendingUpdate = profile },
                         onEdit = {
+                            editorError = null
                             editingProfile = profile
                             loadingEditor = true
                             editingYamlText = ""
                             scope.launch {
                                 val res = vm.loadProfileRaw(profile.id)
+                                if (editingProfile?.id != profile.id) return@launch
                                 loadingEditor = false
-                                res.onSuccess { editingYamlText = it }
+                                res.onSuccess { original = it; editingYamlText = it }
                                     .onFailure {
                                         editingProfile = null
                                         vm.showMessage(it.message ?: "读取失败")
@@ -196,6 +212,21 @@ fun ProfilesScreen(
         )
     }
 
+    pendingUpdate?.let { profile ->
+        AlertDialog(
+            onDismissRequest = { pendingUpdate = null },
+            title = { Text("更新「${profile.name}」？") },
+            text = { Text("订阅内容将替换这份配置，包括已保存的本地规则。") },
+            confirmButton = {
+                Button(onClick = {
+                    pendingUpdate = null
+                    vm.updateSubscription(profile)
+                }, enabled = !disabled) { Text("更新") }
+            },
+            dismissButton = { TextButton(onClick = { pendingUpdate = null }) { Text("取消") } }
+        )
+    }
+
     // Delete Confirmation Dialog
     pendingDelete?.let { target ->
         AlertDialog(
@@ -220,7 +251,7 @@ fun ProfilesScreen(
     // Full-screen YAML Editor Dialog
     editingProfile?.let { target ->
         Dialog(
-            onDismissRequest = { editingProfile = null },
+            onDismissRequest = { if (!state.busy) editingProfile = null },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
             Scaffold(
@@ -234,17 +265,18 @@ fun ProfilesScreen(
                             )
                         },
                         navigationIcon = {
-                            IconButton(onClick = { editingProfile = null }) {
+                            IconButton(enabled = !state.busy, onClick = { editingProfile = null }) {
                                 Icon(Icons.Rounded.Close, "关闭")
                             }
                         },
                         actions = {
                             TextButton(
-                                enabled = !loadingEditor && !state.busy,
+                                enabled = !loadingEditor && !disabled,
                                 onClick = {
-                                    val txt = editingYamlText
-                                    editingProfile = null
-                                    vm.saveEditedProfile(target, txt)
+                                    editorError = null
+                                    vm.saveEditedProfile(target, original, editingYamlText) { error ->
+                                        if (error == null) editingProfile = null else editorError = error
+                                    }
                                 }
                             ) {
                                 Text("校验并保存", fontWeight = FontWeight.Bold)
@@ -260,6 +292,9 @@ fun ProfilesScreen(
                 } else {
                     OutlinedTextField(
                         value = editingYamlText,
+                        readOnly = state.busy,
+                        isError = editorError != null,
+                        supportingText = { editorError?.let { Text(it) } },
                         onValueChange = { editingYamlText = it },
                         textStyle = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = FontFamily.Monospace,
@@ -288,13 +323,12 @@ private fun ProfileCard(
     onDelete: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
-        border = if (active) BorderStroke(1.8.dp, MaterialTheme.colorScheme.primary)
-        else BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = if (active) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(MaterialTheme.shapes.large)
             .clickable(enabled = !busy, onClick = onSelect)
     ) {
         Column(modifier = Modifier.padding(18.dp)) {
@@ -382,11 +416,7 @@ private fun ProfileCard(
             HorizontalDivider(thickness = 0.6.dp, color = MaterialTheme.colorScheme.outlineVariant)
             Spacer(Modifier.height(6.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Toolbar {
                 if (profile.sourceType == "url" && profile.url.isNotBlank()) {
                     TextButton(onClick = onUpdate, enabled = !busy) {
                         Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))

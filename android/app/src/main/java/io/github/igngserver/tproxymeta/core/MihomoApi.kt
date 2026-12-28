@@ -2,6 +2,12 @@ package io.github.igngserver.tproxymeta.core
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
+import java.io.IOException
+import kotlin.coroutines.resume
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -137,20 +143,31 @@ class MihomoApi {
         nodeName: String,
         testUrl: String,
         timeoutMs: Int = 5000
-    ): Int = withContext(Dispatchers.IO) {
+    ): Int = suspendCancellableCoroutine { result ->
         val urlEnc = URLEncoder.encode(testUrl, "UTF-8")
         val path = "/proxies/${encodePath(nodeName)}/delay?url=$urlEnc&timeout=$timeoutMs"
-        val req = reqBuilder(port, secret, path).get().build()
-        try {
-            localClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext -1
-                val json = JSONObject(resp.body?.string() ?: "{}")
-                val delay = json.optInt("delay", 0)
-                if (delay > 0) delay else -1
+        val call = localClient.newCall(reqBuilder(port, secret, path).get().build())
+        result.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                result.resume(if (e is java.net.SocketTimeoutException) -2 else -1)
             }
-        } catch (_: Throwable) {
-            -1
-        }
+
+            override fun onResponse(call: Call, response: Response) {
+                val delay = try {
+                    response.use {
+                        when {
+                            it.code == 504 || it.code == 408 -> -2
+                            !it.isSuccessful -> -1
+                            else -> JSONObject(it.body?.string() ?: "{}").optInt("delay").takeIf { ms -> ms > 0 } ?: -1
+                        }
+                    }
+                } catch (_: Exception) {
+                    -1
+                }
+                result.resume(delay)
+            }
+        })
     }
 
     suspend fun testGroupDelay(
@@ -195,20 +212,46 @@ class MihomoApi {
             }
         }
 
-    suspend fun getConnectionsSummary(port: Int, secret: String): TrafficStats =
+    suspend fun connections(port: Int, secret: String, details: Boolean): ConnectionsSnapshot =
         withContext(Dispatchers.IO) {
             val req = reqBuilder(port, secret, "/connections").get().build()
             localClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext TrafficStats()
-                val json = JSONObject(resp.body?.string() ?: "{}")
+                check(resp.isSuccessful) { "连接查询失败 (HTTP ${resp.code})" }
+                val json = JSONObject(resp.body?.string() ?: error("连接响应为空"))
                 val conns = json.optJSONArray("connections")
-                TrafficStats(
-                    upTotal = json.optLong("uploadTotal", 0L),
-                    downTotal = json.optLong("downloadTotal", 0L),
+                val totals = TrafficStats(
+                    upTotal = json.getLong("uploadTotal"),
+                    downTotal = json.getLong("downloadTotal"),
                     connectionsCount = conns?.length() ?: 0
                 )
+                val items = if (!details || conns == null) emptyList() else buildList {
+                    for (i in 0 until conns.length()) {
+                        val item = conns.optJSONObject(i) ?: continue
+                        val meta = item.optJSONObject("metadata") ?: continue
+                        val chains = item.optJSONArray("chains")
+                        val id = item.optString("id")
+                        if (id.isBlank()) continue
+                        add(ConnectionInfo(
+                            id = id, host = meta.optString("host"),
+                            source = meta.optString("sourceIP"), destination = meta.optString("destinationIP"),
+                            port = meta.optString("destinationPort"), network = meta.optString("network"),
+                            chains = if (chains == null) emptyList() else List(chains.length()) { chains.optString(it) },
+                            rule = item.optString("rule"), payload = item.optString("rulePayload"),
+                            upload = item.optLong("upload"), download = item.optLong("download")
+                        ))
+                    }
+                }
+                ConnectionsSnapshot(totals, items.distinctBy { it.id })
             }
         }
+
+    suspend fun closeConnection(port: Int, secret: String, id: String) = withContext(Dispatchers.IO) {
+        require(id.matches(Regex("[a-zA-Z0-9_-]+"))) { "无法识别连接 ID" }
+        val req = reqBuilder(port, secret, "/connections/${encodePath(id)}").delete().build()
+        localClient.newCall(req).execute().use { resp ->
+            check(resp.isSuccessful) { "无法关闭连接 (HTTP ${resp.code})" }
+        }
+    }
 
     suspend fun downloadSubscription(
         url: String,

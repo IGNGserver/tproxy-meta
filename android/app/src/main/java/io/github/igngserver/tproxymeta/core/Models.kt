@@ -43,7 +43,7 @@ data class ProfileMeta(
 data class ProxyNodeInfo(
     val name: String,
     val type: String,
-    val delay: Int? = null, // null = untested, -1 = timeout/failed, >0 = ms
+    val delay: Int? = null, // null = untested, -1 = failed, -2 = timeout, >0 = ms
     val isGroup: Boolean = false,
     val now: String? = null,
     val all: List<String> = emptyList()
@@ -80,3 +80,21 @@ data class SubDownloadResult(
     val total: Long = 0L,
     val expire: Long = 0L
 )
+
+data class ConnectionInfo(
+    val id: String,
+    val host: String,
+    val source: String,
+    val destination: String,
+    val port: String,
+    val network: String,
+    val chains: List<String>,
+    val rule: String,
+    val payload: String,
+    val upload: Long,
+    val download: Long
+) {
+    val target get() = host.ifBlank { destination }
+}
+
+data class ConnectionsSnapshot(val totals: TrafficStats, val items: List<ConnectionInfo>)
