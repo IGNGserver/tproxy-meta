@@ -26,7 +26,8 @@ object ConfigCompiler {
         tproxyPort: Int = 7893,
         mixedPort: Int = 7890,
         dnsPort: Int = 1053,
-        apiPort: Int = 19093
+        apiPort: Int = 19093,
+        dualStack: Boolean = false
     ): String {
         val loaderOptions = LoaderOptions().apply {
             codePointLimit = 32 * 1024 * 1024 // 32 MB for huge airport configs
@@ -54,7 +55,7 @@ object ConfigCompiler {
         out["mixed-port"] = mixedPort
         out["allow-lan"] = false
         out["bind-address"] = "127.0.0.1"
-        out["ipv6"] = false
+        out["ipv6"] = dualStack
         out["log-level"] = "warning"
         out["external-controller"] = "127.0.0.1:$apiPort"
         out["secret"] = secret
@@ -82,7 +83,7 @@ object ConfigCompiler {
                     "override-destination" to true
                 ),
                 "TLS" to linkedMapOf(
-                    "ports" to listOf(443, 8443, 5228)
+                    "ports" to listOf(443, 8443)
                 ),
                 "QUIC" to linkedMapOf(
                     "ports" to listOf(443, 8443)
@@ -90,9 +91,9 @@ object ConfigCompiler {
             )
         )
 
-        // Build clean, leak-free redir-host DNS configuration
+        // Only intercepted DNS is resolved here. Shared Android resolvers remain native.
         val origDns = rawMap["dns"] as? Map<*, *>
-        out["dns"] = buildSafeDns(origDns, dnsPort)
+        out["dns"] = buildSafeDns(origDns, dnsPort, dualStack)
 
         val skipKeys = setOf(
             "mode", "port", "socks-port", "redir-port", "tproxy-port", "mixed-port",
@@ -123,10 +124,27 @@ object ConfigCompiler {
             out["rules"] = mergedRules
         }
 
-        return yaml.dump(out)
+        if (!dualStack) return yaml.dump(out)
+
+        // Separate loopback listeners avoid exposing DNS or the mixed proxy on LAN.
+        // The root service tests both TCP and UDP sockets before enabling IPv6 rules.
+        val dnsOutbound = "tproxy-meta-dns6"
+        val proxies = (out["proxies"] as? List<*>).orEmpty()
+        require(proxies.none { (it as? Map<*, *>)?.get("name") == dnsOutbound }) {
+            "双栈 DNS 出站名称冲突"
+        }
+        out["proxies"] = proxies + listOf(mapOf("name" to dnsOutbound, "type" to "dns"))
+        out["listeners"] = listOf(
+            mapOf("name" to "tproxy6", "type" to "tproxy", "listen" to "::1", "port" to 7894, "udp" to true),
+            mapOf(
+                "name" to "tproxy6-dns", "type" to "tproxy", "listen" to "::1",
+                "port" to 7895, "udp" to true, "proxy" to dnsOutbound
+            )
+        )
+        return "# tproxy-meta dual\n" + yaml.dump(out)
     }
 
-    private fun buildSafeDns(origDns: Map<*, *>?, dnsPort: Int): LinkedHashMap<String, Any?> {
+    private fun buildSafeDns(origDns: Map<*, *>?, dnsPort: Int, dualStack: Boolean): LinkedHashMap<String, Any?> {
         // Preserve group-pinned DoH if explicitly configured by the profile
         val origNs = (origDns?.get("nameserver") as? List<*>)
             ?.mapNotNull { it?.toString()?.trim() }
@@ -137,7 +155,7 @@ object ConfigCompiler {
         val dns = LinkedHashMap<String, Any?>()
         dns["enable"] = true
         dns["listen"] = "127.0.0.1:$dnsPort"
-        dns["ipv6"] = false
+        dns["ipv6"] = dualStack
         dns["enhanced-mode"] = "redir-host"
         dns["use-hosts"] = true
         dns["default-nameserver"] = listOf("223.5.5.5", "119.29.29.29")

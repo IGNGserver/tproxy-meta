@@ -1,15 +1,15 @@
 #!/system/bin/sh
-# Root Manager Action button: displays quick status
+# Root Manager quick check. Never print SSIDs, controller credentials or raw logs.
 MODDIR=${0%/*}
 . "$MODDIR/lib.sh"
-load_state
-echo "=== TProxy Meta Status ==="
-echo "Enabled: $ENABLED"
-echo "Runtime State: $(cat "$RUNTIME_STATEFILE" 2>/dev/null || echo unknown)"
-echo "Active Profile: $ACTIVE_PROFILE ($PROXY_MODE)"
-echo "App Mode: $APP_MODE"
-echo "Wi-Fi Auto-Sleep: $WIFI_AUTO_SLEEP (ssid=$(get_current_wifi_ssid))"
-echo "Restore on Boot: $RESTORE_ON_BOOT"
-echo "Mihomo PID: $(cat "$MIHOMO_PIDFILE" 2>/dev/null || echo none)"
-echo "--- Recent Logs ---"
-tail -n 12 "$LOGFILE" 2>/dev/null || true
+. "$MODDIR/status.sh"
+lock_acquire || exit 1
+inspect_runtime
+echo "=== TProxy Meta ==="
+echo "Enabled: $ENABLED  State: $phase  Daemon: $daemon"
+echo "Core: $alive  Listeners: $ready  Rules: $intact  Takeover: $takeover"
+echo "Mode: $PROXY_MODE  Apps: $APP_MODE  DNS: $DNS_MODE  IPv6: $IPV6_MODE"
+echo "Network: $transport  Auto-sleep: $WIFI_AUTO_SLEEP ($WIFI_SLEEP_MODE)"
+echo "Restore on boot: $RESTORE_ON_BOOT"
+[ -z "$lerr" ] || printf '%s\n' "$lerr"
+exit 0

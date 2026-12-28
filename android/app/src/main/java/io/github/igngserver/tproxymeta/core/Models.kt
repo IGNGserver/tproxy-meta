@@ -25,8 +25,59 @@ data class DaemonStatus(
     val apiPort: Int = 19093,
     val mixedPort: Int = 7890,
     val tproxyPort: Int = 7893,
-    val lastError: String = ""
+    val lastError: String = "",
+    val protocol: Int = 1,
+    val phase: String = runtimeState,
+    val listenersReady: Boolean? = null,
+    val takeoverActive: Boolean? = null,
+    val transport: String = "unknown",
+    val validated: Boolean? = null,
+    val ipv6Mode: String = "fallback",
+    val dnsMode: String = "unknown",
+    val failurePolicy: String = "direct",
+    val wifiSleepMode: String = "deep",
+    val nativeCount: Int = 0
+) {
+    override fun toString() = "DaemonStatus(phase=$phase, rulesIntact=$rulesIntact)"
+}
+
+// Separate from InstalledAppInfo, whose package name is a UI list key.
+data class AppIdentity(val userId: Int, val uid: Int, val packages: Set<String>) {
+    fun entry(packageName: String): String {
+        require(packageName in packages)
+        return if (userId == 0) packageName else "$packageName@$userId"
+    }
+}
+
+data class NetworkDiagnostics(
+    val phase: String,
+    val coreAlive: Boolean,
+    val listenersReady: Boolean,
+    val rulesIntact: Boolean,
+    val takeoverActive: Boolean,
+    val guardAttached: Boolean,
+    val flowTracking: Boolean,
+    val transport: String,
+    val validated: Boolean?,
+    val vpnObserved: Boolean?,
+    val dnsMode: String,
+    val ipv6Mode: String,
+    val ipv4Route: String,
+    val ipv6Route: String,
+    val iptablesBackend: String,
+    val fwmark: String,
+    val priority: Int,
+    val table: Int,
+    val coreAt: Long,
+    val reloadAt: Long,
+    val networkAt: Long,
+    val rulesAt: Long,
+    val ipv4ReturnHits: Long?,
+    val natReturnHits: Long?,
+    val ipv6ReturnHits: Long?
 )
+
+data class CorePaths(val direct: Int, val forwarded: Int, val unknown: Int)
 
 data class ProfileMeta(
     val id: String,

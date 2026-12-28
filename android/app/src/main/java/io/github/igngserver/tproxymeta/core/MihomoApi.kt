@@ -23,6 +23,7 @@ class MihomoApi {
 
     private val localClient = OkHttpClient.Builder()
         .proxy(Proxy.NO_PROXY)
+        .followRedirects(false)
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
@@ -46,6 +47,32 @@ class MihomoApi {
             b.header("Authorization", "Bearer $secret")
         }
         return b
+    }
+
+    // Null means the core cannot identify any live connection for this UID.
+    // Avoid exporting destinations, URLs, credentials or per-connection metadata.
+    suspend fun observedPaths(status: DaemonStatus, uid: Int): CorePaths? = withContext(Dispatchers.IO) {
+        if (!status.mihomoRunning || uid < 0) return@withContext null
+        val req = reqBuilder(status.apiPort, status.secret, "/connections").get().build()
+        localClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@withContext null
+            val list = JSONObject(resp.body?.string() ?: "{}").optJSONArray("connections")
+                ?: return@withContext null
+            var direct = 0
+            var forwarded = 0
+            var unknown = 0
+            for (index in 0 until list.length()) {
+                val row = list.optJSONObject(index) ?: continue
+                if (row.optJSONObject("metadata")?.optInt("uid", -1) != uid) continue
+                val outbound = row.optJSONArray("chains")?.optString(0).orEmpty()
+                when (outbound) {
+                    "DIRECT" -> direct++
+                    "", "REJECT", "REJECT-DROP", "PASS" -> unknown++
+                    else -> forwarded++
+                }
+            }
+            if (direct + forwarded + unknown == 0) null else CorePaths(direct, forwarded, unknown)
+        }
     }
 
     suspend fun getProxies(port: Int, secret: String): Pair<List<ProxyGroupInfo>, Map<String, ProxyNodeInfo>> =
